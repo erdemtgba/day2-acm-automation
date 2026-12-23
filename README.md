@@ -1,42 +1,36 @@
 # ACM Day-2 Label Generator
 
-`acm-day2-label-generator.sh`, `policy-repo` içindeki policy overlay, change ve
-base dizinlerini analiz eder ve Hub cluster üzerinde kullanılacak şu çıktıları
-üretir:
+`acm-day2-label-generator.sh`, `policy-repo` içindeki policy overlay ve base
+dizinlerini analiz eder ve Hub cluster üzerinde çalıştırılacak managed cluster
+label scriptini üretir:
 
 | Çıktı | İçerik |
 |---|---|
 | `apply-labels-<cluster>.sh` | `oc label managedcluster` komutları (çalıştırılabilir script) |
-| `apply-manifestworks-<cluster>.sh` | `manifestwork/` altındaki ManifestWork'leri tek seferlik uygulayan script: oluştur → `Applied` bekle → sil |
-| `manifestwork/manifestwork-<cluster>-<policy>-<secim>.yaml` | Seçilen her overlay/change dizininin `kubectl kustomize` çıktısını içeren, `propagationPolicy: Orphan` ve `updateStrategy: ServerSideApply` (`force`) ayarlı OCM ManifestWork |
 
-Örnek çıktı dizini (`--output-dir out/`):
+Üretilen label'lar şu standarttadır:
 
 ```
-out/
-├── apply-labels-ocp-prod-01.sh
-├── apply-manifestworks-ocp-prod-01.sh
-└── manifestwork/
-    ├── manifestwork-ocp-prod-01-kubeletconfig-overlays-prod.yaml
-    └── manifestwork-ocp-prod-01-logging6-change-prod.yaml
+sot/day2-<policy>=overlays-<overlay>   # policy'nin overlay'i varsa
+sot/day2-<policy>=base                 # policy'nin overlay'i yoksa
 ```
 
-`manifestwork/` dizini birden fazla çalıştırmanın dosyalarını biriktirebilir.
-Script eski dosyaları silmez. Aynı cluster için önceki bir çalıştırmadan kalan
-ve bu çalıştırmada üretilmeyen dosyalar için uyarı verir. Uygulama scripti
-yalnızca o çalıştırmada üretilen ManifestWork'leri uygular.
+Örnek:
+
+```bash
+oc label managedcluster ocp-prod-01 sot/day2-logging6=overlays-prod --overwrite
+oc label managedcluster ocp-prod-01 sot/day2-kubeletmaster=base --overwrite
+```
+
+> **Not:** ManifestWork üretimi şu an **devre dışıdır**. İlgili kod ileride
+> kullanılmak üzere scriptte tutulmaktadır; ayrıntılar için
+> [ManifestWork üretimi (devre dışı)](#manifestwork-üretimi-devre-dışı)
+> bölümüne bakın.
 
 ## Gereksinimler
 
 - `bash` 3.2+ ve `git` (remote repo için)
-- ManifestWork üretimi için:
-  - [`yq`](https://github.com/mikefarah/yq) **v4+** (mikefarah). Aynı adlı Python `yq` desteklenmez.
-  - `kubectl`, `oc` veya `kustomize`. Bu sırayla aranır ve ilk bulunan kullanılır (`kubectl kustomize`, `oc kustomize`, `kustomize build`).
 - Opsiyonel: `whiptail` veya `dialog`. Bunlar yoksa standart `read` akışı kullanılır.
-
-Araçlar, seçim menüleri açılmadan önce kontrol edilir. Eksik bir araç varsa
-script hemen hata verir. Yalnızca label üretmek için `--no-manifestwork`
-kullanılabilir; bu modda `yq` ve `kubectl` gerekmez.
 
 ## Kullanım
 
@@ -49,9 +43,8 @@ chmod +x acm-day2-label-generator.sh
 |---|---|---|
 | `--repo VALUE` | `POLICY_REPO` | Yerel policy-repo yolu veya Git remote URL'si |
 | `--cluster NAME` | `CLUSTER_NAME` | Managed cluster adı; verilmezse sorulur |
-| `--output-dir DIR` | | Çıktı dizini (varsayılan: `.`); yoksa oluşturulur. ManifestWork YAML'ları `DIR/manifestwork/` altına yazılır |
+| `--output-dir DIR` | | Çıktı dizini (varsayılan: `.`); yoksa oluşturulur |
 | `--output PATH` | | Label scriptinin yolu (varsayılan: `DIR/apply-labels-<cluster>.sh`) |
-| `--no-manifestwork` | | ManifestWork üretmez, yalnızca label scripti üretir |
 
 `--repo` bir yerel checkout yolu veya Git remote URL'si olabilir. Remote repo
 geçici bir dizine shallow clone edilir ve işlem bitince temizlenir:
@@ -63,47 +56,84 @@ geçici bir dizine shallow clone edilir ve işlem bitince temizlenir:
 	--output-dir out/
 ```
 
-Repo hiç verilmezse lokal testler için istenen örnek policy ağacını temsil eden
-mock envanter kullanılır. Mock envanterde derlenecek dizin olmadığı için bu
-modda yalnızca label scripti üretilir. Verilen yerel repo veya remote URL
-geçersizse script hata ile sonlanır. Script, checkout içindeki `resources`
-dizinini bulur ve yalnızca bu dizinin altındaki policy'leri kullanır. Repo
-kökünde `resources` yoksa alt dizinlerdeki `resources` dizinlerini de bulur.
+Repo hiç verilmezse lokal testler için örnek policy ağacını temsil eden mock
+envanter kullanılır. Verilen yerel repo veya remote URL geçersizse script hata
+ile sonlanır. Script, checkout içindeki `resources` dizinini bulur ve yalnızca
+bu dizinin altındaki policy'leri kullanır. Repo kökünde `resources` yoksa alt
+dizinlerdeki `resources` dizinlerini de bulur.
 
 Cluster adı, hub'da aynı adlı namespace'e karşılık geldiği için DNS-1123 label
 kuralına uymalıdır: küçük harf, rakam ve `-`, en fazla 63 karakter.
 
+Label adının `sot/` sonrasındaki kısmı (`day2-<policy>`) ve label değeri
+Kubernetes kuralı gereği en fazla 63 karakter olabilir; aşan veya geçersiz
+karakter içeren değerlerde script hata verir.
+
+Hub üzerinde uygulamak için:
+
+```bash
+bash apply-labels-ocp-prod-01.sh
+```
+
 ## Overlay seçimleri
+
+Seçim yalnızca `resources/<policy>/overlays/` altındaki dizinlere göre yapılır.
+`resources/<policy>/change/` dizinleri dikkate alınmaz.
+
+- **Birden fazla overlay:** Kullanıcıya menüyle sorulur ve
+  `sot/day2-<policy>=overlays-<overlay>` üretilir.
+- **Tek overlay:** Sorulmadan o overlay seçilir.
+- **Overlay yok:** Kullanıcıya hiçbir şey sorulmadan
+  `sot/day2-<policy>=base` üretilir.
 
 Script tüm policy'leri taradıktan sonra aynı overlay kümesine sahip policy'leri
 gruplar. Örneğin `prod,test` kullanan policy'ler birlikte gösterilir;
 `prod,test,staging` kullanan policy'ler ise ayrı bir grup olarak ele alınır.
 Grup seçiminde seçilen overlay, gruptaki tüm policy'lere uygulanır.
-Aynı overlay kümesine sahip olmayan policy'ler ayrı ayrı sorulur. Overlay
-bulunmayan policy'ler `sot/<policy>=base` etiketiyle üretilir.
+Aynı overlay kümesine sahip olmayan policy'ler ayrı ayrı sorulur.
 
-### `change` dizini olan policy'ler
+### Eski label formatından geçiş
 
-Bazı policy'lerde `base` ve `overlays` dışında opsiyonel bir `change` dizini
-bulunabilir (`resources/<policy>/change/<isim>/`, örn. `prod`, `test`,
-`prod-ocpadmins`). Bu dizine sahip policy'ler ortak overlay gruplarına dahil
-edilmez; sırası geldiğinde ayrı bir menüyle sorulur. Menüde `change-<isim>`
-seçenekleri, policy'nin overlay'leri varsa `overlays-<overlay>` seçenekleri,
-overlay yoksa `base` seçeneği listelenir. `change` seçimi şu etiketi üretir:
+Önceki sürümler `sot/<policy>=<değer>` formatında label üretiyordu. Yeni script
+bu label'ları silmez; `sot/day2-<policy>` label'ları bunların yanına eklenir.
+Placement'lar yeni label'lara geçirildikten sonra eski label'lar hub üzerinde
+şu şekilde kaldırılabilir:
 
-```
-sot/<policy>=change-<isim>
+```bash
+oc label managedcluster <cluster> sot/<policy>-
 ```
 
-`change` dizininin alt dizini yoksa (örneğin yalnızca `kustomization.yaml`
-içeriyorsa) seçenek `change` olur ve `sot/<policy>=change` etiketi üretilir.
-Policy'nin overlay'i de yoksa kullanıcıya hiçbir şey sorulmadan bu etiket
-doğrudan üretilir; overlay'i varsa menüde `change` ve `overlays-<overlay>`
-seçenekleri gösterilir.
+## ManifestWork üretimi (devre dışı)
 
-`change` dizini olmayan policy'ler önceki gibi overlay/base mantığıyla çalışır.
+> Bu özellik şu an **kapalıdır**; script ManifestWork veya
+> `apply-manifestworks-<cluster>.sh` üretmez. Kod ileride kullanılmak üzere
+> scriptte tutulmaktadır. Tekrar açmak için scriptte:
+>
+> 1. `GENERATE_MANIFESTWORK=true` yapın.
+> 2. `main` içindeki `prepare_manifestwork_tools` ve `generate_manifestworks`
+>    çağrılarını, `write_output` içindeki ManifestWork bloklarını,
+>    `prepare_output_dir` içindeki alt dizin kontrolünü ve `parse_args`
+>    içindeki `--no-manifestwork` seçeneğini yorumdan çıkarın
+>    (`[DEVRE DIŞI]` ile işaretlidir).
+>
+> Açıldığında [`yq`](https://github.com/mikefarah/yq) **v4+** (mikefarah) ve
+> `kubectl`, `oc` veya `kustomize` araçlarından biri gerekir. `change/`
+> desteği kaldırıldığı için yalnızca `overlays-<x>` seçimleri derlenir.
+>
+> Aşağıdaki bölümler özellik açıldığındaki davranışı referans olarak
+> anlatmaktadır.
 
-## ManifestWork üretimi
+Açıkken üretilen ek çıktılar:
+
+| Çıktı | İçerik |
+|---|---|
+| `apply-manifestworks-<cluster>.sh` | `manifestwork/` altındaki ManifestWork'leri tek seferlik uygulayan script: oluştur → `Applied` bekle → sil |
+| `manifestwork/manifestwork-<cluster>-<policy>-<secim>.yaml` | Seçilen her overlay dizininin `kubectl kustomize` çıktısını içeren, `propagationPolicy: Orphan` ve `updateStrategy: ServerSideApply` (`force`) ayarlı OCM ManifestWork |
+
+`manifestwork/` dizini birden fazla çalıştırmanın dosyalarını biriktirebilir.
+Script eski dosyaları silmez. Aynı cluster için önceki bir çalıştırmadan kalan
+ve bu çalıştırmada üretilmeyen dosyalar için uyarı verir. Uygulama scripti
+yalnızca o çalıştırmada üretilen ManifestWork'leri uygular.
 
 ManifestWork'ler, cluster kurulumunda yalnızca bir kez uygulanması gereken
 kritik altyapı yapılandırmalarını (KubeletConfig, MachineConfigPool vb.)
@@ -115,8 +145,6 @@ Seçim sonucu ile derlenen dizin arasındaki eşleşme:
 | Seçim (label değeri) | Derlenen dizin |
 |---|---|
 | `overlays-<x>` | `resources/<policy>/overlays/<x>/` |
-| `change-<x>` | `resources/<policy>/change/<x>/` |
-| `change` | `resources/<policy>/change/` |
 | `base` | ManifestWork üretilmez (ACM Policy tarafından yönetilir) |
 
 Her seçim için ayrı bir ManifestWork üretilir:
@@ -132,7 +160,7 @@ metadata:
     acm-sot/policy: <policy>
     acm-sot/selection: <secim>
   annotations:
-    acm-sot/source-path: <policy>/<overlays|change>/<x>
+    acm-sot/source-path: <policy>/overlays/<x>
     acm-sot/lifecycle: apply-once
 spec:
   deleteOption:
@@ -165,10 +193,9 @@ uygulandıktan sonra silinerek elde edilir:
 | `deleteOption.propagationPolicy: Orphan` | ManifestWork silindiğinde objeler cluster'dan silinmez. |
 | `apply-manifestworks-<cluster>.sh` | Her ManifestWork'ü oluşturur, `Applied` koşulunu bekler ve siler. Silme sonrası objeler cluster'da kalır ve artık hiçbir şey tarafından yönetilmez. |
 
-Hub üzerinde uygulamak için:
+Hub üzerinde uygulamak için (label scriptinden sonra):
 
 ```bash
-bash apply-labels-ocp-prod-01.sh
 bash apply-manifestworks-ocp-prod-01.sh
 ```
 

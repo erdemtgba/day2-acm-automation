@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 #
-# ACM Day-2 policy overlay analizcisi, managed cluster label üreticisi ve
-# tek seferlik (Orphan) OCM ManifestWork üreticisi.
+# ACM Day-2 policy overlay analizcisi ve managed cluster label üreticisi.
+#
+# Label standardı: sot/day2-<policy>=<değer>
+#   <değer> = overlays-<overlay>  (policy'nin overlays/ dizini varsa, seçilen overlay)
+#   <değer> = base                (policy'nin overlay'i yoksa; kullanıcıya sorulmaz)
 #
 #   ./acm-day2-label-generator.sh --repo /path/to/policy-repo
 #   ./acm-day2-label-generator.sh --repo https://github.com/example/policy-repo.git
@@ -11,8 +14,13 @@
 # Çıktılar (varsayılan olarak --output-dir, yani bulunulan dizin altına):
 #   apply-labels-<cluster>.sh
 #       Hub üzerinde çalıştırılacak "oc label managedcluster" komutları.
+#
+# [DEVRE DIŞI] ManifestWork üretimi şu an kapalıdır. İlgili fonksiyonlar
+# ileride tekrar kullanılabilmesi için scriptte tutulmakta, ancak çağrıları
+# yorum satırına alınmıştır (bkz. "ManifestWork üretimi" bölümü ve main).
+# Aktif olduğunda üretilen çıktılar:
 #   manifestwork/manifestwork-<cluster>-<policy>-<secim>.yaml
-#       Seçilen her overlay/change dizini için "kubectl kustomize" ile derlenen
+#       Seçilen her overlay dizini için "kubectl kustomize" ile derlenen
 #       objeleri içeren ManifestWork. Her obje için updateStrategy=ServerSideApply
 #       (force) tanımlıdır: obje yoksa oluşturulur, varsa güncellenir.
 #       spec.deleteOption.propagationPolicy=Orphan olduğu için ManifestWork
@@ -37,7 +45,11 @@ OUTPUT_FILE=""
 OUTPUT_DIR="."
 UI_TOOL=""
 CLUSTER_NAME="${CLUSTER_NAME:-}"
-GENERATE_MANIFESTWORK=true
+# Label anahtarı öneki: sot/day2-<policy>
+LABEL_PREFIX="sot/day2-"
+# [DEVRE DIŞI] ManifestWork üretimi kapalı. Tekrar açmak için true yapın ve
+# main / write_output / parse_args içindeki yorum satırlarını geri alın.
+GENERATE_MANIFESTWORK=false
 KUSTOMIZE_CMD=()
 
 # OCM work webhook'u ManifestWork içindeki manifestlerin toplam boyutunu
@@ -74,14 +86,6 @@ MOCK_OVERLAYS=(
   "logging6|test"
 )
 MOCK_BASE_POLICIES=("kubeletmaster" "monitoring")
-# Format: policy|change. resources/<policy>/change/<change> dizinlerini temsil eder.
-MOCK_CHANGES=(
-  "logging6|prod"
-  "logging6|test"
-  "logging6|prod-ocpadmins"
-)
-# Alt dizini olmayan (yalnızca kustomization.yaml içeren) change dizinine sahip policy'ler.
-MOCK_FLAT_CHANGE_POLICIES=("monitoring")
 
 POLICIES=()
 POLICY_COUNT=0
@@ -90,9 +94,6 @@ POLICY_DIR_KEYS=()
 POLICY_DIR_VALUES=()
 OVERLAY_POLICIES=()
 OVERLAYS=()
-CHANGE_DIR_POLICIES=()
-CHANGE_POLICIES=()
-CHANGES=()
 BASE_POLICIES=()
 SELECTED_POLICIES=()
 SELECTED_VALUES=()
@@ -113,23 +114,25 @@ MANIFESTWORK_FILES=()
 usage() {
   cat <<EOF
 Kullanım: $SCRIPT_NAME [--repo PATH_OR_GIT_URL] [--cluster NAME] [--output-dir DIR]
-          [--output /path/to/file] [--no-manifestwork]
+          [--output /path/to/file]
 
 Seçenekler:
   --repo VALUE        Yerel policy-repo yolu veya Git repo URL'si (varsayılan: POLICY_REPO)
   --cluster NAME      Managed cluster adı (varsayılan: CLUSTER_NAME, verilmezse sorulur)
-  --output-dir DIR    Üretilen dosyaların yazılacağı dizin (varsayılan: .);
-                      ManifestWork YAML'ları DIR/$MANIFESTWORK_SUBDIR/ altına yazılır
+  --output-dir DIR    Üretilen dosyaların yazılacağı dizin (varsayılan: .)
   --output PATH       Label scriptinin yolu (varsayılan: DIR/apply-labels-<cluster>.sh)
-  --no-manifestwork   ManifestWork üretme; yalnızca label scriptini üret
   -h, --help          Bu yardımı göster
 
-Repo verilmezse örnek mock envanter kullanılır; mock envanterde kustomize
-dizinleri olmadığı için yalnızca label scripti üretilir.
+Label formatı: ${LABEL_PREFIX}<policy>=overlays-<overlay> | base
+Overlay'i olan policy'ler için overlay seçimi sorulur; overlay'i olmayan
+policy'ler için soru sorulmadan "base" label'ı üretilir.
 
-ManifestWork üretimi için yq (mikefarah, v4+) ve kubectl, oc veya kustomize
-araçlarından biri gerekir.
+Repo verilmezse örnek mock envanter kullanılır.
 EOF
+  # [DEVRE DIŞI] ManifestWork açıldığında usage'a eklenecek satırlar:
+  #   --output-dir DIR    ... ManifestWork YAML'ları DIR/$MANIFESTWORK_SUBDIR/ altına yazılır
+  #   --no-manifestwork   ManifestWork üretme; yalnızca label scriptini üret
+  #   ManifestWork üretimi için yq (mikefarah, v4+) ve kubectl, oc veya kustomize gerekir.
 }
 
 # Hata mesajını stderr'e yazıp scripti kontrollü şekilde sonlandırır.
@@ -238,10 +241,11 @@ parse_args() {
         OUTPUT_FILE="$2"
         shift 2
         ;;
-      --no-manifestwork)
-        GENERATE_MANIFESTWORK=false
-        shift
-        ;;
+      # [DEVRE DIŞI] ManifestWork kapalı olduğu için seçenek kullanılmıyor.
+      # --no-manifestwork)
+      #   GENERATE_MANIFESTWORK=false
+      #   shift
+      #   ;;
       -h|--help)
         usage
         exit 0
@@ -277,11 +281,12 @@ prepare_output_dir() {
   fi
   mkdir -p "$OUTPUT_DIR" || die "Çıktı dizini oluşturulamadı: $OUTPUT_DIR"
   [[ -w "$OUTPUT_DIR" ]] || die "Çıktı dizinine yazılamıyor: $OUTPUT_DIR"
+  # [DEVRE DIŞI] ManifestWork alt dizini kontrolü.
   # ManifestWork alt dizini yalnızca gerektiğinde oluşturulur; ama aynı adda bir
   # dosya varsa bu, seçimler yapılmadan önce fark edilir.
-  if [[ -e "$OUTPUT_DIR/$MANIFESTWORK_SUBDIR" && ! -d "$OUTPUT_DIR/$MANIFESTWORK_SUBDIR" ]]; then
-    die "ManifestWork alt dizini bir dizin değil: $OUTPUT_DIR/$MANIFESTWORK_SUBDIR"
-  fi
+  # if [[ -e "$OUTPUT_DIR/$MANIFESTWORK_SUBDIR" && ! -d "$OUTPUT_DIR/$MANIFESTWORK_SUBDIR" ]]; then
+  #   die "ManifestWork alt dizini bir dizin değil: $OUTPUT_DIR/$MANIFESTWORK_SUBDIR"
+  # fi
 }
 
 # ---------------------------------------------------------------------------
@@ -371,24 +376,13 @@ load_mock_inventory() {
     BASE_POLICIES+=("$policy")
     register_policy "$policy"
   done
-  for entry in "${MOCK_CHANGES[@]}"; do
-    policy="${entry%%|*}"
-    CHANGE_DIR_POLICIES+=("$policy")
-    CHANGE_POLICIES+=("$policy")
-    CHANGES+=("${entry#*|}")
-    register_policy "$policy"
-  done
-  for policy in "${MOCK_FLAT_CHANGE_POLICIES[@]}"; do
-    CHANGE_DIR_POLICIES+=("$policy")
-    register_policy "$policy"
-  done
 }
 
-# Gerçek repo içindeki resources/<policy>/overlays/<overlay>,
-# resources/<policy>/change/<change> ve resources/<policy>/base dizinlerini
-# tarayıp policy envanterini oluşturur.
+# Gerçek repo içindeki resources/<policy>/overlays/<overlay> ve
+# resources/<policy>/base dizinlerini tarayıp policy envanterini oluşturur.
+# change/ dizinleri dikkate alınmaz; seçim yalnızca overlay'lere göre yapılır.
 load_repo_inventory() {
-  local resource_dir policy overlay_dir overlay base_dir relative_dir change_dir
+  local resource_dir policy overlay_dir overlay base_dir
   local inventory_file
   inventory_file="$WORK_DIR/policy-repo-inventory"
 
@@ -403,20 +397,6 @@ load_repo_inventory() {
           overlay="${overlay_dir##*/}"
           OVERLAY_POLICIES+=("$policy")
           OVERLAYS+=("$overlay")
-        done < <(find "$resource_dir" -mindepth 1 -maxdepth 1 -type d -print0)
-        ;;
-      */resources/*/change)
-        # Yalnızca resources/<policy>/change dizinini kabul et; örneğin
-        # overlays/change gibi daha derindeki dizinler policy sayılmaz.
-        relative_dir="${resource_dir#"$RESOURCES_PATH"/}"
-        [[ "$relative_dir" == */*/* ]] && continue
-        policy="${relative_dir%/change}"
-        # change dizini alt dizin içermese de (yalnızca kustomization.yaml) kaydedilir.
-        CHANGE_DIR_POLICIES+=("$policy")
-        register_policy "$policy" "${resource_dir%/change}"
-        while IFS= read -r -d '' change_dir; do
-          CHANGE_POLICIES+=("$policy")
-          CHANGES+=("${change_dir##*/}")
         done < <(find "$resource_dir" -mindepth 1 -maxdepth 1 -type d -print0)
         ;;
       */resources/*/base)
@@ -483,25 +463,8 @@ policy_overlays() {
   return 0
 }
 
-# Belirli bir policy için change/ altındaki dizin adlarını sıralı ve tekrarsız listeler.
-policy_changes() {
-  local policy="$1" i
-  for ((i = 0; i < ${#CHANGE_POLICIES[@]}; i++)); do
-    [[ "${CHANGE_POLICIES[$i]}" == "$policy" ]] && printf '%s\n' "${CHANGES[$i]}"
-  done | sort -u
-}
-
-# Policy'nin change/ dizini olup olmadığını kontrol eder (alt dizin şart değil).
-policy_has_change() {
-  local policy="$1" i
-  for ((i = 0; i < ${#CHANGE_DIR_POLICIES[@]}; i++)); do
-    [[ "${CHANGE_DIR_POLICIES[$i]}" == "$policy" ]] && return 0
-  done
-  return 1
-}
-
 # ---------------------------------------------------------------------------
-# Overlay / change seçimleri
+# Overlay seçimleri
 # ---------------------------------------------------------------------------
 
 # Policy'nin overlay listesini sıralı ve tekrarsız grup imzasına dönüştürür.
@@ -523,14 +486,12 @@ find_overlay_group() {
 }
 
 # Tüm policy'leri tarayıp aynı overlay kümesine sahip olanları gruplar.
-# change/ dizini olan policy'ler gruplara dahil edilmez; ayrıca sorulur.
 choose_common_overlay_groups() {
   local policy signature group_index policy_list selected_index value
   local group_policies=()
   local group_options=()
 
   for policy in "${POLICIES[@]}"; do
-    policy_has_change "$policy" && continue
     signature="$(overlay_signature "$policy")"
     [[ -n "$signature" ]] || continue
     if group_index="$(find_overlay_group "$signature")"; then
@@ -578,7 +539,8 @@ common_group_contains() {
   return 1
 }
 
-# Policy için base veya overlay seçer; ortak gruplar dışında kalanları ayrı sorar.
+# Policy için overlay seçer; ortak gruplar dışında kalanları ayrı sorar.
+# Overlay yoksa kullanıcıya sorulmadan base seçilir; tek overlay varsa o seçilir.
 choose_overlay() {
   local policy="$1"
   local overlays=()
@@ -608,66 +570,41 @@ choose_overlay() {
   SELECTED_VALUES+=("overlays-${overlays[$((selected_index - 1))]}")
 }
 
-# change/ dizini olan policy için change-<dizin> seçeneklerini, varsa
-# overlays-<overlay> seçeneklerini, overlay yoksa base seçeneğini listeler.
-# change/ alt dizin içermiyorsa seçenek "change" olur; overlay da yoksa
-# kullanıcıya sorulmadan doğrudan sot/<policy>=change üretilir.
-choose_change() {
-  local policy="$1"
-  local menu_options=()
-  local item selected_index
-  local change_count=0
-  while IFS= read -r item; do
-    [[ -n "$item" ]] || continue
-    menu_options+=("change-$item")
-    change_count=$((change_count + 1))
-  done < <(policy_changes "$policy")
-  [[ $change_count -gt 0 ]] || menu_options+=("change")
-  local overlay_count=0
-  while IFS= read -r item; do
-    [[ -n "$item" ]] || continue
-    menu_options+=("overlays-$item")
-    overlay_count=$((overlay_count + 1))
-  done < <(policy_overlays "$policy" | sort -u)
-
-  if [[ $change_count -eq 0 && $overlay_count -eq 0 ]]; then
-    SELECTED_POLICIES+=("$policy")
-    SELECTED_VALUES+=("change")
-    return 0
-  fi
-
-  if [[ $overlay_count -eq 0 ]] && contains "$policy" "${BASE_POLICIES[@]+"${BASE_POLICIES[@]}"}"; then
-    menu_options+=("base")
-  fi
-
-  selected_index="$(ui_menu "$policy policy için change seçin" "${menu_options[@]}")"
-  SELECTED_POLICIES+=("$policy")
-  SELECTED_VALUES+=("${menu_options[$((selected_index - 1))]}")
-}
-
 # ---------------------------------------------------------------------------
 # Label komutları
 # ---------------------------------------------------------------------------
 
 # Kullanıcı seçimlerini oc label managedcluster komutlarına dönüştürür.
-# SELECTED_VALUES label değerini hazır tutar: base, overlays-<x> veya change-<x>.
+# Label anahtarı: sot/day2-<policy>; değer: base veya overlays-<x>.
 # Geçersiz bir label adı/değeri hub'da "oc label" aşamasında hata vereceği için
 # burada erkenden yakalanır.
 build_commands() {
-  local i policy value
+  local i policy value key name
   for ((i = 0; i < ${#SELECTED_POLICIES[@]}; i++)); do
     policy="${SELECTED_POLICIES[$i]}"
     value="${SELECTED_VALUES[$i]}"
-    is_valid_label_segment "$policy" \
-      || die "Policy adı geçerli bir label adı değil (en fazla 63 karakter, alfanümerik/-/_/.): sot/$policy"
+    key="${LABEL_PREFIX}${policy}"
+    # Prefix'ten ("sot/") sonraki ad kısmı 63 karakter sınırına tabidir.
+    name="${key#*/}"
+    is_valid_label_segment "$name" \
+      || die "Label adı geçersiz (en fazla 63 karakter, alfanümerik/-/_/.): $key"
     is_valid_label_segment "$value" \
-      || die "Label değeri geçersiz (en fazla 63 karakter, alfanümerik/-/_/.): sot/$policy=$value"
-    LABEL_COMMANDS+=("oc label managedcluster $CLUSTER_NAME sot/$policy=$value --overwrite")
+      || die "Label değeri geçersiz (en fazla 63 karakter, alfanümerik/-/_/.): $key=$value"
+    LABEL_COMMANDS+=("oc label managedcluster $CLUSTER_NAME $key=$value --overwrite")
   done
 }
 
 # ---------------------------------------------------------------------------
-# ManifestWork üretimi (kustomize + yq)
+# ManifestWork üretimi (kustomize + yq)  [DEVRE DIŞI]
+#
+# Bu bölümdeki fonksiyonlar ileride tekrar kullanılmak üzere tutulmaktadır;
+# şu an hiçbiri çağrılmıyor. Tekrar açmak için:
+#   1. GENERATE_MANIFESTWORK=true yapın,
+#   2. main içindeki prepare_manifestwork_tools / generate_manifestworks
+#      çağrılarını, write_output içindeki ManifestWork bloklarını ve
+#      parse_args içindeki --no-manifestwork seçeneğini yorumdan çıkarın.
+# Not: change/ desteği kaldırıldığı için selection_source_dir içindeki change
+# eşlemeleri şu an kullanılmamaktadır.
 # ---------------------------------------------------------------------------
 
 # ManifestWork üretimi için gereken araçları doğrular ve kustomize komutunu seçer.
@@ -1067,14 +1004,16 @@ warn_stale_manifestworks() {
   done
 }
 
-# Üretilen komutları terminale yazdırır. Label scripti ve uygulama scripti
-# çıktı dizinine, ManifestWork YAML'ları çıktı dizinindeki manifestwork/ alt
-# dizinine taşınır. Dosyalar ancak tüm adımlar başarılıysa yazıldığı için hata
-# durumunda yarım çıktı kalmaz.
+# Üretilen komutları terminale yazdırır ve label scriptini çıktı dizinine
+# taşır. Dosya ancak tüm adımlar başarılıysa yazıldığı için hata durumunda
+# yarım çıktı kalmaz.
+# [DEVRE DIŞI] ManifestWork açıkken uygulama scripti çıktı dizinine, ManifestWork
+# YAML'ları ise manifestwork/ alt dizinine taşınır (aşağıdaki yorumlu bloklar).
 write_output() {
-  local command file
-  local apply_script=""
-  local mw_dir="$OUTPUT_DIR/$MANIFESTWORK_SUBDIR"
+  local command
+  # local file
+  # local apply_script=""
+  # local mw_dir="$OUTPUT_DIR/$MANIFESTWORK_SUBDIR"
   printf '\nÜretilen label komutları:\n'
   for command in "${LABEL_COMMANDS[@]}"; do
     printf '%s\n' "$command"
@@ -1082,34 +1021,37 @@ write_output() {
 
   [[ -n "$OUTPUT_FILE" ]] || OUTPUT_FILE="$OUTPUT_DIR/apply-labels-$CLUSTER_NAME.sh"
   write_label_script "$WORK_DIR/labels.sh"
-  if [[ ${#MANIFESTWORK_FILES[@]} -gt 0 ]]; then
-    apply_script="apply-manifestworks-$CLUSTER_NAME.sh"
-    write_manifestwork_apply_script "$WORK_DIR/$apply_script"
-  fi
+  # [DEVRE DIŞI] ManifestWork uygulama scripti
+  # if [[ ${#MANIFESTWORK_FILES[@]} -gt 0 ]]; then
+  #   apply_script="apply-manifestworks-$CLUSTER_NAME.sh"
+  #   write_manifestwork_apply_script "$WORK_DIR/$apply_script"
+  # fi
 
   mv "$WORK_DIR/labels.sh" "$OUTPUT_FILE" || die "Label scripti yazılamadı: $OUTPUT_FILE"
   printf '\nÜretilen dosyalar:\n'
   printf '  %s\n' "$OUTPUT_FILE"
-  if [[ -n "$apply_script" ]]; then
-    mkdir -p "$mw_dir" || die "ManifestWork dizini oluşturulamadı: $mw_dir"
-    mv "$WORK_DIR/$apply_script" "$OUTPUT_DIR/$apply_script" \
-      || die "Uygulama scripti yazılamadı: $OUTPUT_DIR/$apply_script"
-    printf '  %s\n' "$OUTPUT_DIR/$apply_script"
-    for file in "${MANIFESTWORK_FILES[@]}"; do
-      mv "$WORK_DIR/$file" "$mw_dir/$file" || die "ManifestWork yazılamadı: $mw_dir/$file"
-      printf '  %s\n' "$mw_dir/$file"
-    done
-    warn_stale_manifestworks "$mw_dir"
-  fi
+  # [DEVRE DIŞI] ManifestWork dosyalarının çıktı dizinine taşınması
+  # if [[ -n "$apply_script" ]]; then
+  #   mkdir -p "$mw_dir" || die "ManifestWork dizini oluşturulamadı: $mw_dir"
+  #   mv "$WORK_DIR/$apply_script" "$OUTPUT_DIR/$apply_script" \
+  #     || die "Uygulama scripti yazılamadı: $OUTPUT_DIR/$apply_script"
+  #   printf '  %s\n' "$OUTPUT_DIR/$apply_script"
+  #   for file in "${MANIFESTWORK_FILES[@]}"; do
+  #     mv "$WORK_DIR/$file" "$mw_dir/$file" || die "ManifestWork yazılamadı: $mw_dir/$file"
+  #     printf '  %s\n' "$mw_dir/$file"
+  #   done
+  #   warn_stale_manifestworks "$mw_dir"
+  # fi
 
   printf '\nHub üzerinde uygulamak için:\n'
   printf '  bash %s\n' "$OUTPUT_FILE"
-  if [[ -n "$apply_script" ]]; then
-    printf '  bash %s\n' "$OUTPUT_DIR/$apply_script"
-    printf '\nNot: ManifestWork dosyalarını doğrudan "oc apply" ile uygulamayın; silinene kadar\n'
-    printf 'objeleri ServerSideApply ile yönetmeye devam ederler. %s\n' "$apply_script"
-    printf 'her ManifestWork için uygula -> Applied bekle -> sil akışını çalıştırır.\n'
-  fi
+  # [DEVRE DIŞI] ManifestWork uygulama talimatları
+  # if [[ -n "$apply_script" ]]; then
+  #   printf '  bash %s\n' "$OUTPUT_DIR/$apply_script"
+  #   printf '\nNot: ManifestWork dosyalarını doğrudan "oc apply" ile uygulamayın; silinene kadar\n'
+  #   printf 'objeleri ServerSideApply ile yönetmeye devam ederler. %s\n' "$apply_script"
+  #   printf 'her ManifestWork için uygula -> Applied bekle -> sil akışını çalıştırır.\n'
+  # fi
 }
 
 # ---------------------------------------------------------------------------
@@ -1123,9 +1065,9 @@ main() {
   prepare_output_dir
   select_ui_tool
   load_inventory
-  # Araç kontrolü menülerden önce yapılır; eksik araç seçimler bittikten
-  # sonra değil, en başta fark edilir.
-  prepare_manifestwork_tools
+  # [DEVRE DIŞI] ManifestWork araç kontrolü. Açıldığında menülerden önce
+  # yapılmalıdır; eksik araç seçimler bittikten sonra değil, en başta fark edilir.
+  # prepare_manifestwork_tools
 
   if [[ -z "$CLUSTER_NAME" ]]; then
     CLUSTER_NAME="$(ui_input 'Managed cluster adını girin')"
@@ -1137,14 +1079,11 @@ main() {
   local policy
   choose_common_overlay_groups
   for policy in "${POLICIES[@]}"; do
-    if policy_has_change "$policy"; then
-      choose_change "$policy"
-    elif ! common_group_contains "$policy"; then
-      choose_overlay "$policy"
-    fi
+    common_group_contains "$policy" || choose_overlay "$policy"
   done
   build_commands
-  generate_manifestworks
+  # [DEVRE DIŞI] ManifestWork üretimi
+  # generate_manifestworks
   write_output
 }
 
